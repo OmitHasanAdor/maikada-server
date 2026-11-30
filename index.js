@@ -30,21 +30,334 @@ const client = new MongoClient(uri, {
 });
 
 async function run() {
-  try {
-    // Vercel-এ ডেপ্লয় করলে নিচের লাইনটি কমেন্ট আউট রাখাই ভালো
+ try {
     await client.connect();
-
     const db = client.db("maikada-db");
-    const usersCollection = db.collection("users");
 
-    // API Routes এখানে লিখবেন
- 
+    const productsCollection = db.collection("products");
+    const categoriesCollection = db.collection("categories");
+    const ordersCollection = db.collection("orders");
 
     console.log("MongoDB connected successfully!");
+
+    // ========== HEALTH ==========
+    app.get("/", (req, res) => {
+      res.send("Maikada server is running!");
+    });
+
+    // ========== CATEGORIES ==========
+    // GET all categories
+    app.get("/categories", async (req, res) => {
+      try {
+        const result = await categoriesCollection
+          .find({ isActive: true })
+          .toArray();
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET single category by slug
+    app.get("/categories/:slug", async (req, res) => {
+      try {
+        const result = await categoriesCollection.findOne({
+          slug: req.params.slug,
+        });
+        if (!result) {
+          return res.status(404).send({ message: "Category not found" });
+        }
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // ========== PRODUCTS ==========
+    // GET all products (filter, sort, search)
+    // Query: ?category=hijab&featured=true&new=true&bestseller=true&search=rose&sort=price_asc|price_desc|newest
+    app.get("/products", async (req, res) => {
+      try {
+        const {
+          category,
+          featured,
+          new: isNew,
+          bestseller,
+          search,
+          sort,
+          minPrice,
+          maxPrice,
+        } = req.query;
+
+        const query = {};
+
+        if (category) query.category = category;
+        if (featured === "true") query.isFeatured = true;
+        if (isNew === "true") query.isNewArrival = true;
+        if (bestseller === "true") query.isBestSeller = true;
+
+        if (search) {
+          query.$or = [
+            { "name.en": { $regex: search, $options: "i" } },
+            { "name.bn": { $regex: search, $options: "i" } },
+            { slug: { $regex: search, $options: "i" } },
+          ];
+        }
+
+        if (minPrice || maxPrice) {
+          query.$and = query.$and || [];
+          const priceField = {
+            $cond: [
+              { $gt: ["$discountPrice", 0] },
+              "$discountPrice",
+              "$regularPrice",
+            ],
+          };
+          // simple filter on discountPrice / regularPrice
+          const priceQuery = {};
+          if (minPrice) priceQuery.$gte = Number(minPrice);
+          if (maxPrice) priceQuery.$lte = Number(maxPrice);
+          query.$or = [
+            { discountPrice: { ...priceQuery, $gt: 0 } },
+            {
+              $and: [
+                { $or: [{ discountPrice: 0 }, { discountPrice: { $exists: false } }] },
+                { regularPrice: priceQuery },
+              ],
+            },
+          ];
+        }
+
+        let sortOption = { createdAt: -1 };
+        if (sort === "price_asc") sortOption = { discountPrice: 1, regularPrice: 1 };
+        if (sort === "price_desc") sortOption = { discountPrice: -1, regularPrice: -1 };
+        if (sort === "newest") sortOption = { createdAt: -1 };
+
+        const result = await productsCollection
+          .find(query)
+          .sort(sortOption)
+          .toArray();
+
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET featured products
+    app.get("/products/featured", async (req, res) => {
+      try {
+        const result = await productsCollection
+          .find({ isFeatured: true })
+          .limit(8)
+          .toArray();
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET new arrivals
+    app.get("/products/new-arrivals", async (req, res) => {
+      try {
+        const result = await productsCollection
+          .find({ isNewArrival: true })
+          .sort({ createdAt: -1 })
+          .limit(8)
+          .toArray();
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET best sellers
+    app.get("/products/best-sellers", async (req, res) => {
+      try {
+        const result = await productsCollection
+          .find({ isBestSeller: true })
+          .limit(8)
+          .toArray();
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET single product by id or slug
+    app.get("/products/:idOrSlug", async (req, res) => {
+      try {
+        const { idOrSlug } = req.params;
+        let result = null;
+
+        if (ObjectId.isValid(idOrSlug)) {
+          result = await productsCollection.findOne({
+            _id: new ObjectId(idOrSlug),
+          });
+        }
+
+        if (!result) {
+          result = await productsCollection.findOne({ slug: idOrSlug });
+        }
+
+        if (!result) {
+          return res.status(404).send({ message: "Product not found" });
+        }
+
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // POST create product (admin later)
+    app.post("/products", async (req, res) => {
+      try {
+        const product = {
+          ...req.body,
+          createdAt: new Date(),
+        };
+        const result = await productsCollection.insertOne(product);
+        res.status(201).send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // PATCH update product
+    app.patch("/products/:id", async (req, res) => {
+      try {
+        const id = req.params.id;
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({ message: "Invalid ID" });
+        }
+        const result = await productsCollection.updateOne(
+          { _id: new ObjectId(id) },
+          { $set: req.body }
+        );
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // DELETE product
+    app.delete("/products/:id", async (req, res) => {
+      try {
+        const id = req.params.id;
+        if (!ObjectId.isValid(id)) {
+          return res.status(400).send({ message: "Invalid ID" });
+        }
+        const result = await productsCollection.deleteOne({
+          _id: new ObjectId(id),
+        });
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // ========== ORDERS (COD) ==========
+    // GET all orders
+    app.get("/orders", async (req, res) => {
+      try {
+        const result = await ordersCollection
+          .find()
+          .sort({ createdAt: -1 })
+          .toArray();
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // GET single order by orderId
+    app.get("/orders/:orderId", async (req, res) => {
+      try {
+        const result = await ordersCollection.findOne({
+          orderId: req.params.orderId,
+        });
+        if (!result) {
+          return res.status(404).send({ message: "Order not found" });
+        }
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // POST place order (guest COD)
+    app.post("/orders", async (req, res) => {
+      try {
+        const count = await ordersCollection.countDocuments();
+        const orderId = `MKD-${1001 + count}`;
+
+        const order = {
+          orderId,
+          ...req.body,
+          paymentMethod: "COD",
+          status: "pending",
+          createdAt: new Date(),
+        };
+
+        const result = await ordersCollection.insertOne(order);
+        res.status(201).send({ ...result, orderId });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // PATCH order status
+    app.patch("/orders/:orderId/status", async (req, res) => {
+      try {
+        const { status } = req.body;
+        const allowed = [
+          "pending",
+          "confirmed",
+          "shipped",
+          "delivered",
+          "cancelled",
+        ];
+        if (!allowed.includes(status)) {
+          return res.status(400).send({ message: "Invalid status" });
+        }
+        const result = await ordersCollection.updateOne(
+          { orderId: req.params.orderId },
+          { $set: { status } }
+        );
+        res.send(result);
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
+
+    // ========== ADMIN STATS (optional test) ==========
+    app.get("/admin/stats", async (req, res) => {
+      try {
+        const totalProducts = await productsCollection.countDocuments();
+        const totalOrders = await ordersCollection.countDocuments();
+        const pendingOrders = await ordersCollection.countDocuments({
+          status: "pending",
+        });
+        const lowStock = await productsCollection.countDocuments({
+          stock: { $lte: 10 },
+        });
+
+        res.send({
+          totalProducts,
+          totalOrders,
+          pendingOrders,
+          lowStock,
+        });
+      } catch (error) {
+        res.status(500).send({ message: error.message });
+      }
+    });
   } catch (error) {
     console.error("Database connection error:", error);
   }
 }
+
 run().catch(console.dir);
 
 app.get('/', (req, res) => {
