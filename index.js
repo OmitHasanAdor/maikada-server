@@ -287,25 +287,30 @@ async function run() {
     });
 
     // POST place order (guest COD)
-    app.post("/orders", async (req, res) => {
-      try {
-        const count = await ordersCollection.countDocuments();
-        const orderId = `MKD-${1001 + count}`;
+   app.post("/orders", async (req, res) => {
+  try {
+    const count = await ordersCollection.countDocuments();
+    const orderId = `MKD-${1001 + count}`;
 
-        const order = {
-          orderId,
-          ...req.body,
-          paymentMethod: "COD",
-          status: "pending",
-          createdAt: new Date(),
-        };
+    const order = {
+      orderId,
+      ...req.body,
+      paymentMethod: "COD",
+      status: "pending",
+      createdAt: new Date(),
+    };
 
-        const result = await ordersCollection.insertOne(order);
-        res.status(201).send({ ...result, orderId });
-      } catch (error) {
-        res.status(500).send({ message: error.message });
-      }
+    const result = await ordersCollection.insertOne(order);
+
+    res.status(201).send({
+      insertedId: result.insertedId,
+      orderId,
+      acknowledged: result.acknowledged,
     });
+  } catch (error) {
+    res.status(500).send({ message: error.message });
+  }
+});
 
     // PATCH order status
     app.patch("/orders/:orderId/status", async (req, res) => {
