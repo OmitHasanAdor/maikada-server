@@ -11,10 +11,8 @@ const port = process.env.PORT || 5000;
 
 // Middleware
 app.use(cors({
-  origin: [
-    'http://localhost:3000'
-],
-  credentials: true
+  origin: ["https://maikada.shop", "http://localhost:3000"],
+  credentials: true,
 }));
 app.use(express.json());
 // app.use(cookieParser());
@@ -225,21 +223,21 @@ async function run() {
     });
 
     // PATCH update product
-    app.patch("/products/:id", async (req, res) => {
-      try {
-        const id = req.params.id;
-        if (!ObjectId.isValid(id)) {
-          return res.status(400).send({ message: "Invalid ID" });
-        }
-        const result = await productsCollection.updateOne(
-          { _id: new ObjectId(id) },
-          { $set: req.body }
-        );
-        res.send(result);
-      } catch (error) {
-        res.status(500).send({ message: error.message });
-      }
-    });
+   app.patch("/products/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid ID" });
+    }
+    const result = await productsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: req.body }
+    );
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: error.message });
+  }
+});
 
     // DELETE product
     app.delete("/products/:id", async (req, res) => {
