@@ -39,9 +39,9 @@ async function run() {
     console.log("MongoDB connected successfully!");
 
     // ========== HEALTH ==========
-    app.get("/", (req, res) => {
-      res.send("Maikada server is running!");
-    });
+    // app.get("/", (req, res) => {
+    //   res.send("Maikada server is running!");
+    // });
 
     // ========== CATEGORIES ==========
     // GET all categories
@@ -74,73 +74,88 @@ async function run() {
     // ========== PRODUCTS ==========
     // GET all products (filter, sort, search)
     // Query: ?category=hijab&featured=true&new=true&bestseller=true&search=rose&sort=price_asc|price_desc|newest
-    app.get("/products", async (req, res) => {
-      try {
-        const {
-          category,
-          featured,
-          new: isNew,
-          bestseller,
-          search,
-          sort,
-          minPrice,
-          maxPrice,
-        } = req.query;
+   app.get("/products", async (req, res) => {
+  try {
+    const {
+      category,
+      featured,
+      new: isNew,
+      bestseller,
+      search,
+      sort,
+      minPrice,
+      maxPrice,
+    } = req.query;
 
-        const query = {};
+    const filter = {};
 
-        if (category) query.category = category;
-        if (featured === "true") query.isFeatured = true;
-        if (isNew === "true") query.isNewArrival = true;
-        if (bestseller === "true") query.isBestSeller = true;
+    if (category) filter.category = category;
+    if (featured === "true") filter.isFeatured = true;
+    if (isNew === "true") filter.isNewArrival = true;
+    if (bestseller === "true") filter.isBestSeller = true;
 
-        if (search) {
-          query.$or = [
-            { "name.en": { $regex: search, $options: "i" } },
-            { "name.bn": { $regex: search, $options: "i" } },
-            { slug: { $regex: search, $options: "i" } },
-          ];
-        }
+    if (search) {
+      filter.$or = [
+        { "name.en": { $regex: search, $options: "i" } },
+        { "name.bn": { $regex: search, $options: "i" } },
+        { slug: { $regex: search, $options: "i" } },
+      ];
+    }
 
-        if (minPrice || maxPrice) {
-          query.$and = query.$and || [];
-          const priceField = {
-            $cond: [
-              { $gt: ["$discountPrice", 0] },
-              "$discountPrice",
-              "$regularPrice",
+    // Effective price: discount if > 0, else regular
+    if (minPrice || maxPrice) {
+      const min = minPrice ? Number(minPrice) : 0;
+      const max = maxPrice ? Number(maxPrice) : Number.MAX_SAFE_INTEGER;
+
+      filter.$expr = {
+        $and: [
+          {
+            $gte: [
+              {
+                $cond: [
+                  { $gt: [{ $ifNull: ["$discountPrice", 0] }, 0] },
+                  "$discountPrice",
+                  "$regularPrice",
+                ],
+              },
+              min,
             ],
-          };
-          // simple filter on discountPrice / regularPrice
-          const priceQuery = {};
-          if (minPrice) priceQuery.$gte = Number(minPrice);
-          if (maxPrice) priceQuery.$lte = Number(maxPrice);
-          query.$or = [
-            { discountPrice: { ...priceQuery, $gt: 0 } },
-            {
-              $and: [
-                { $or: [{ discountPrice: 0 }, { discountPrice: { $exists: false } }] },
-                { regularPrice: priceQuery },
-              ],
-            },
-          ];
-        }
+          },
+          {
+            $lte: [
+              {
+                $cond: [
+                  { $gt: [{ $ifNull: ["$discountPrice", 0] }, 0] },
+                  "$discountPrice",
+                  "$regularPrice",
+                ],
+              },
+              max,
+            ],
+          },
+        ],
+      };
+    }
 
-        let sortOption = { createdAt: -1 };
-        if (sort === "price_asc") sortOption = { discountPrice: 1, regularPrice: 1 };
-        if (sort === "price_desc") sortOption = { discountPrice: -1, regularPrice: -1 };
-        if (sort === "newest") sortOption = { createdAt: -1 };
+    let sortOption = { createdAt: -1 };
+    if (sort === "price_asc") {
+      sortOption = { regularPrice: 1 };
+    } else if (sort === "price_desc") {
+      sortOption = { regularPrice: -1 };
+    } else if (sort === "newest") {
+      sortOption = { createdAt: -1 };
+    }
 
-        const result = await productsCollection
-          .find(query)
-          .sort(sortOption)
-          .toArray();
+    const result = await productsCollection
+      .find(filter)
+      .sort(sortOption)
+      .toArray();
 
-        res.send(result);
-      } catch (error) {
-        res.status(500).send({ message: error.message });
-      }
-    });
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: error.message });
+  }
+});
 
     // GET featured products
     app.get("/products/featured", async (req, res) => {
