@@ -3,6 +3,7 @@ const cors = require('cors');
 // const cookieParser = require('cookie-parser');
 // const jwt = require('jsonwebtoken');
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
+const { sendMetaPurchase } = require("./metaCapi");
 const dotenv = require('dotenv');
 dotenv.config();
 
@@ -299,8 +300,8 @@ async function run() {
       }
     });
 
-    // POST place order (guest COD)
-   app.post("/orders", async (req, res) => {
+// POST place order (guest COD)
+app.post("/orders", async (req, res) => {
   try {
     const count = await ordersCollection.countDocuments();
     const orderId = `MKD-${1001 + count}`;
@@ -314,6 +315,20 @@ async function run() {
     };
 
     const result = await ordersCollection.insertOne(order);
+
+    // Meta CAPI — non-blocking
+    sendMetaPurchase({
+      orderId,
+      value: order.totalPrice ?? order.subtotal ?? 0,
+      currency: "BDT",
+      items: order.items || [],
+      customer: order.customer || {},
+      eventSourceUrl: "https://maikada.shop/order-success",
+      clientIp:
+        req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+        req.socket?.remoteAddress,
+      userAgent: req.headers["user-agent"],
+    }).catch((err) => console.error("Meta CAPI:", err?.message || err));
 
     res.status(201).send({
       insertedId: result.insertedId,
