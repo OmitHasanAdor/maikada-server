@@ -463,6 +463,7 @@ app.post("/orders", async (req, res) => {
 });
 
 // Meta Ads insights (last 7 days)
+// Meta Ads insights
 app.get("/admin/marketing/meta-insights", async (req, res) => {
   try {
     const act = process.env.META_AD_ACCOUNT_ID;
@@ -474,6 +475,8 @@ app.get("/admin/marketing/meta-insights", async (req, res) => {
         configured: false,
       });
     }
+
+    const range = req.query.range === "30" ? "last_30d" : "last_7d";
     const fields = [
       "campaign_name",
       "spend",
@@ -484,9 +487,11 @@ app.get("/admin/marketing/meta-insights", async (req, res) => {
       "actions",
       "cost_per_action_type",
     ].join(",");
+
     const url =
       `https://graph.facebook.com/v21.0/${act}/insights` +
-      `?level=campaign&date_preset=last_7d&fields=${fields}&access_token=${encodeURIComponent(token)}`;
+      `?level=campaign&date_preset=${range}&fields=${fields}` +
+      `&access_token=${encodeURIComponent(token)}`;
 
     const r = await fetch(url);
     const data = await r.json();
@@ -495,15 +500,20 @@ app.get("/admin/marketing/meta-insights", async (req, res) => {
         configured: true,
         error: data.error.message,
         data: [],
+        range: range === "last_30d" ? 30 : 7,
       });
     }
-    res.send({ configured: true, data: data.data || [] });
+    res.send({
+      configured: true,
+      data: data.data || [],
+      range: range === "last_30d" ? 30 : 7,
+    });
   } catch (e) {
     res.status(500).send({ message: e.message });
   }
 });
 
-// GA4 basic report (last 7 days)
+// GA4 overview
 app.get("/admin/marketing/ga4-overview", async (req, res) => {
   try {
     const propertyId = process.env.GA4_PROPERTY_ID;
@@ -518,6 +528,7 @@ app.get("/admin/marketing/ga4-overview", async (req, res) => {
       });
     }
 
+    const days = req.query.range === "30" ? 30 : 7;
     const accessToken = await getGoogleAccessTokenFromSA();
     if (!accessToken) {
       return res.status(500).send({
@@ -527,7 +538,12 @@ app.get("/admin/marketing/ga4-overview", async (req, res) => {
     }
 
     const body = {
-      dateRanges: [{ startDate: "7daysAgo", endDate: "today" }],
+      dateRanges: [
+        {
+          startDate: days === 30 ? "30daysAgo" : "7daysAgo",
+          endDate: "today",
+        },
+      ],
       metrics: [
         { name: "activeUsers" },
         { name: "sessions" },
@@ -554,6 +570,7 @@ app.get("/admin/marketing/ga4-overview", async (req, res) => {
       return res.status(400).send({
         configured: true,
         error: data.error.message,
+        range: days,
       });
     }
 
@@ -571,7 +588,7 @@ app.get("/admin/marketing/ga4-overview", async (req, res) => {
       overview[n] = values[i]?.value ?? "0";
     });
 
-    res.send({ configured: true, overview, raw: data });
+    res.send({ configured: true, overview, range: days });
   } catch (e) {
     res.status(500).send({ message: e.message });
   }
