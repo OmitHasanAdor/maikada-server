@@ -4,6 +4,7 @@ const cors = require('cors');
 // const jwt = require('jsonwebtoken');
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
 const { sendMetaPurchase } = require("./metaCapi");
+const crypto = require("crypto");
 const dotenv = require('dotenv');
 dotenv.config();
 
@@ -27,6 +28,56 @@ const client = new MongoClient(uri, {
     deprecationErrors: true,
   }
 });
+
+
+
+// ——— helpers ———
+function getGoogleAccessToken() {
+  // minimal JWT for service account → oauth2 token
+  // requires: GA4_PROPERTY_ID, GOOGLE_CLIENT_EMAIL, GOOGLE_PRIVATE_KEY
+}
+
+async function getGoogleAccessTokenFromSA() {
+  const email = process.env.GOOGLE_CLIENT_EMAIL;
+  let key = process.env.GOOGLE_PRIVATE_KEY;
+  if (!email || !key) return null;
+  key = key.replace(/\\n/g, "\n");
+
+  const now = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(
+    JSON.stringify({ alg: "RS256", typ: "JWT" })
+  ).toString("base64url");
+  const payload = Buffer.from(
+    JSON.stringify({
+      iss: email,
+      scope: "https://www.googleapis.com/auth/analytics.readonly",
+      aud: "https://oauth2.googleapis.com/token",
+      iat: now,
+      exp: now + 3600,
+    })
+  ).toString("base64url");
+
+  const sign = crypto.createSign("RSA-SHA256");
+  sign.update(`${header}.${payload}`);
+  sign.end();
+  const signature = sign.sign(key, "base64url");
+  const jwt = `${header}.${payload}.${signature}`;
+
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion: jwt,
+    }),
+  });
+  const data = await res.json();
+  if (!data.access_token) {
+    console.error("GA4 token error", data);
+    return null;
+  }
+  return data.access_token;
+}
 
 async function run() {
  try {
@@ -386,6 +437,155 @@ app.post("/orders", async (req, res) => {
         res.status(500).send({ message: error.message });
       }
     });
+
+
+
+// admin marketting stats
+
+    app.get("/admin/marketing-status", (req, res) => {
+  res.send({
+    capiConfigured: Boolean(
+      process.env.META_CAPI_ACCESS_TOKEN && process.env.META_PIXEL_ID
+    ),
+    pixelId: process.env.META_PIXEL_ID || null,
+    metaAdsConfigured: Boolean(
+      process.env.META_AD_ACCOUNT_ID &&
+        (process.env.META_ADS_READ_TOKEN || process.env.META_CAPI_ACCESS_TOKEN)
+    ),
+    ga4Configured: Boolean(
+      process.env.GA4_PROPERTY_ID &&
+        process.env.GOOGLE_CLIENT_EMAIL &&
+        process.env.GOOGLE_PRIVATE_KEY
+    ),
+    adAccountId: process.env.META_AD_ACCOUNT_ID || null,
+    ga4PropertyId: process.env.GA4_PROPERTY_ID || null,
+  });
+});
+
+// Meta Ads insights (last 7 days)
+app.get("/admin/marketing/meta-insights", async (req, res) => {
+  try {
+    const act = process.env.META_AD_ACCOUNT_ID;
+    const token =
+      process.env.META_ADS_READ_TOKEN || process.env.META_CAPI_ACCESS_TOKEN;
+    if (!act || !token) {
+      return res.status(503).send({
+        message: "Meta Ads not configured",
+        configured: false,
+      });
+    }
+    const fields = [
+      "campaign_name",
+      "spend",
+      "impressions",
+      "clicks",
+      "cpc",
+      "ctr",
+      "actions",
+      "cost_per_action_type",
+    ].join(",");
+    const url =
+      `https://graph.facebook.com/v21.0/${act}/insights` +
+      `?level=campaign&date_preset=last_7d&fields=${fields}&access_token=${encodeURIComponent(token)}`;
+
+    const r = await fetch(url);
+    const data = await r.json();
+    if (data.error) {
+      return res.status(400).send({
+        configured: true,
+        error: data.error.message,
+        data: [],
+      });
+    }
+    res.send({ configured: true, data: data.data || [] });
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+// GA4 basic report (last 7 days)
+app.get("/admin/marketing/ga4-overview", async (req, res) => {
+  try {
+    const propertyId = process.env.GA4_PROPERTY_ID;
+    if (
+      !propertyId ||
+      !process.env.GOOGLE_CLIENT_EMAIL ||
+      !process.env.GOOGLE_PRIVATE_KEY
+    ) {
+      return res.status(503).send({
+        configured: false,
+        message: "GA4 API not configured",
+      });
+    }
+
+    const accessToken = await getGoogleAccessTokenFromSA();
+    if (!accessToken) {
+      return res.status(500).send({
+        configured: true,
+        message: "Failed to get Google access token",
+      });
+    }
+
+    const body = {
+      dateRanges: [{ startDate: "7daysAgo", endDate: "today" }],
+      metrics: [
+        { name: "activeUsers" },
+        { name: "sessions" },
+        { name: "screenPageViews" },
+        { name: "ecommercePurchases" },
+        { name: "purchaseRevenue" },
+        { name: "addToCarts" },
+      ],
+    };
+
+    const r = await fetch(
+      `https://analyticsdata.googleapis.com/v1beta/properties/${propertyId}:runReport`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }
+    );
+    const data = await r.json();
+    if (data.error) {
+      return res.status(400).send({
+        configured: true,
+        error: data.error.message,
+      });
+    }
+
+    const values = data.rows?.[0]?.metricValues || [];
+    const names = [
+      "activeUsers",
+      "sessions",
+      "screenPageViews",
+      "ecommercePurchases",
+      "purchaseRevenue",
+      "addToCarts",
+    ];
+    const overview = {};
+    names.forEach((n, i) => {
+      overview[n] = values[i]?.value ?? "0";
+    });
+
+    res.send({ configured: true, overview, raw: data });
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+//     app.get("/admin/marketing-status", (req, res) => {
+//   res.send({
+//     capiConfigured: Boolean(
+//       process.env.META_CAPI_ACCESS_TOKEN && process.env.META_PIXEL_ID
+//     ),
+//     pixelId: process.env.META_PIXEL_ID || null,
+//   });
+// });
+
   } catch (error) {
     console.error("Database connection error:", error);
   }
