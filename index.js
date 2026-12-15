@@ -12,10 +12,18 @@ const app = express();
 const port = process.env.PORT || 5000;
 
 // Middleware
-app.use(cors({
-  origin: ["https://maikada.shop", "http://localhost:3000"],
-  credentials: true,
-}));
+app.use(
+  cors({
+    origin: [
+      "https://maikada.shop",
+      "https://www.maikada.shop",
+      "http://localhost:3000",
+    ],
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+  })
+);
 app.use(express.json());
 // app.use(cookieParser());
 
@@ -593,6 +601,10 @@ app.get("/admin/marketing/ga4-overview", async (req, res) => {
     res.status(500).send({ message: e.message });
   }
 });
+
+
+// admin accounts
+
 
 //     app.get("/admin/marketing-status", (req, res) => {
 //   res.send({
