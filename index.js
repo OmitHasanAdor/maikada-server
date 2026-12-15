@@ -15,8 +15,8 @@ const port = process.env.PORT || 5000;
 app.use(
   cors({
     origin: [
-      "https://maikada.shop",
       "https://www.maikada.shop",
+      "https://maikada.shop",
       "http://localhost:3000",
     ],
     credentials: true,
@@ -382,7 +382,7 @@ app.post("/orders", async (req, res) => {
       currency: "BDT",
       items: order.items || [],
       customer: order.customer || {},
-      eventSourceUrl: "https://maikada.shop/order-success",
+      eventSourceUrl: "https://www.maikada.shop/order-success",
       clientIp:
         req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
         req.socket?.remoteAddress,

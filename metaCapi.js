@@ -67,7 +67,7 @@ async function sendMetaPurchase({
         event_name: "Purchase",
         event_time: eventTime,
         event_id: eventId,
-        event_source_url: eventSourceUrl || "https://maikada.shop/checkout",
+        event_source_url: eventSourceUrl || "https://www.maikada.shop/checkout",
         action_source: "website",
         user_data,
         custom_data: {
