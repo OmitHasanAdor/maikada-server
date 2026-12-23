@@ -95,6 +95,9 @@ async function run() {
     const productsCollection = db.collection("products");
     const categoriesCollection = db.collection("categories");
     const ordersCollection = db.collection("orders");
+    const promoCollection = db.collection("promo_codes");
+    const reviewsCollection = db.collection("reviews");
+// const promoCollection = db.collection("promo_codes");
 
     console.log("MongoDB connected successfully!");
 
@@ -445,6 +448,217 @@ app.post("/orders", async (req, res) => {
         res.status(500).send({ message: error.message });
       }
     });
+
+    // collection
+
+
+// POST /promo/validate
+app.post("/promo/validate", async (req, res) => {
+  try {
+    const code = String(req.body.code || "")
+      .trim()
+      .toUpperCase();
+    const subtotal = Number(req.body.subtotal) || 0;
+
+    if (!code) {
+      return res.status(400).send({ message: "Code required" });
+    }
+
+    const promo = await promoCollection.findOne({
+      code,
+      isActive: true,
+    });
+
+    if (!promo) {
+      return res.status(404).send({ message: "Invalid promo code" });
+    }
+
+    if (promo.expiresAt && new Date(promo.expiresAt) < new Date()) {
+      return res.status(400).send({ message: "Promo expired" });
+    }
+
+    const minOrder = Number(promo.minOrder) || 0;
+    if (subtotal < minOrder) {
+      return res.status(400).send({
+        message: `Minimum order ৳${minOrder}`,
+        minOrder,
+      });
+    }
+
+    let discount = 0;
+    if (promo.type === "percent") {
+      discount = Math.round((subtotal * Number(promo.value)) / 100);
+      if (promo.maxDiscount > 0) {
+        discount = Math.min(discount, Number(promo.maxDiscount));
+      }
+    } else {
+      // fixed
+      discount = Math.min(Number(promo.value) || 0, subtotal);
+    }
+
+    res.send({
+      code: promo.code,
+      type: promo.type,
+      value: promo.value,
+      discount,
+      label: promo.label || promo.code,
+    });
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+// ——— PUBLIC: reviews for a product ———
+app.get("/reviews", async (req, res) => {
+  try {
+    const { productSlug, productId } = req.query;
+    const q = { isApproved: true };
+    if (productSlug) q.productSlug = productSlug;
+    else if (productId) q.productId = productId;
+    else return res.status(400).send({ message: "productSlug required" });
+
+    const result = await reviewsCollection
+      .find(q)
+      .sort({ sortOrder: 1, createdAt: -1 })
+      .toArray();
+    res.send(result);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+// ——— ADMIN: all reviews ———
+app.get("/admin/reviews", async (req, res) => {
+  try {
+    const result = await reviewsCollection
+      .find()
+      .sort({ createdAt: -1 })
+      .toArray();
+    res.send(result);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+app.post("/admin/reviews", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const doc = {
+      productId: body.productId || "",
+      productSlug: body.productSlug || "",
+      productName: body.productName || "",
+      customerName: body.customerName || "Customer",
+      rating: Math.min(5, Math.max(1, Number(body.rating) || 5)),
+      text: body.text || "",
+      images: Array.isArray(body.images) ? body.images : [],
+      isApproved: body.isApproved !== false,
+      sortOrder: Number(body.sortOrder) || 0,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    const r = await reviewsCollection.insertOne(doc);
+    res.status(201).send({ ...doc, _id: r.insertedId });
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+app.patch("/admin/reviews/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid ID" });
+    }
+    const { _id, createdAt, ...rest } = req.body || {};
+    const r = await reviewsCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { ...rest, updatedAt: new Date() } }
+    );
+    res.send(r);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+app.delete("/admin/reviews/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid ID" });
+    }
+    const r = await reviewsCollection.deleteOne({ _id: new ObjectId(id) });
+    res.send(r);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+// ——— PROMO (validate already থাকলে skip) ———
+app.get("/admin/promos", async (req, res) => {
+  try {
+    const result = await promoCollection.find().sort({ createdAt: -1 }).toArray();
+    res.send(result);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+app.post("/admin/promos", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const code = String(body.code || "").trim().toUpperCase();
+    if (!code) return res.status(400).send({ message: "Code required" });
+
+    const doc = {
+      code,
+      type: body.type === "percent" ? "percent" : "fixed",
+      value: Number(body.value) || 0,
+      minOrder: Number(body.minOrder) || 0,
+      maxDiscount: Number(body.maxDiscount) || 0,
+      isActive: body.isActive !== false,
+      expiresAt: body.expiresAt ? new Date(body.expiresAt) : null,
+      label: body.label || code,
+      createdAt: new Date(),
+    };
+    const r = await promoCollection.insertOne(doc);
+    res.status(201).send({ ...doc, _id: r.insertedId });
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+app.patch("/admin/promos/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid ID" });
+    }
+    const body = { ...(req.body || {}) };
+    if (body.code) body.code = String(body.code).trim().toUpperCase();
+    if (body.expiresAt) body.expiresAt = new Date(body.expiresAt);
+    delete body._id;
+    const r = await promoCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: body }
+    );
+    res.send(r);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
+
+app.delete("/admin/promos/:id", async (req, res) => {
+  try {
+    const id = req.params.id;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: "Invalid ID" });
+    }
+    const r = await promoCollection.deleteOne({ _id: new ObjectId(id) });
+    res.send(r);
+  } catch (e) {
+    res.status(500).send({ message: e.message });
+  }
+});
 
 
 
