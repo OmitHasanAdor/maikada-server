@@ -426,6 +426,22 @@ app.post("/orders", async (req, res) => {
       }
     });
 
+
+    app.delete("/orders/:orderId", async (req, res) => {
+  try {
+    const result = await ordersCollection.deleteOne({
+      orderId: req.params.orderId,
+    });
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ message: "Order not found" });
+    }
+    res.send(result);
+  } catch (error) {
+    res.status(500).send({ message: error.message });
+  }
+});
+
+
     // ========== ADMIN STATS (optional test) ==========
     app.get("/admin/stats", async (req, res) => {
       try {
