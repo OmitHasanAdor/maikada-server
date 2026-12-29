@@ -6,8 +6,10 @@ const crypto = require("crypto");
 // const cookieParser = require('cookie-parser');
 // const jwt = require('jsonwebtoken');
 const { MongoClient, ServerApiVersion, ObjectId } = require('mongodb');
-const { sendMetaPurchase } = require("./metaCapi");
 const { createSteadfastOrder, getStatusByInvoice } = require("./steadfast");
+const { sendMetaPurchase } = require("./metaCapi");
+const { sendGa4Purchase } = require("./ga4Measurement");
+const { sendTikTokPurchase } = require("./tiktokEvents");
 
 const app = express();
 const port = process.env.PORT || 5000;
@@ -364,7 +366,7 @@ async function run() {
     });
 
     // POST place order (guest COD)
-   app.post("/orders", async (req, res) => {
+ app.post("/orders", async (req, res) => {
   try {
     const clientIp =
       (req.headers["x-forwarded-for"] || "")
@@ -399,22 +401,47 @@ async function run() {
       status: "pending",
       clientIp,
       userAgent: req.headers["user-agent"] || "",
-      courier: null, // filled after Steadfast push
+      courier: null,
       createdAt: new Date(),
     };
 
     const result = await ordersCollection.insertOne(order);
 
+    const value = order.totalPrice ?? order.subtotal ?? 0;
+    const items = order.items || [];
+    const customer = order.customer || {};
+    const userAgent = req.headers["user-agent"];
+    const eventSourceUrl = "https://www.maikada.shop/order-success";
+
+    // Non-blocking: Meta + GA4 + TikTok
     sendMetaPurchase({
       orderId,
-      value: order.totalPrice ?? order.subtotal ?? 0,
+      value,
       currency: "BDT",
-      items: order.items || [],
-      customer: order.customer || {},
-      eventSourceUrl: "https://www.maikada.shop/order-success",
+      items,
+      customer,
+      eventSourceUrl,
       clientIp,
-      userAgent: req.headers["user-agent"],
+      userAgent,
     }).catch((err) => console.error("Meta CAPI:", err?.message || err));
+
+    sendGa4Purchase({
+      orderId,
+      value,
+      currency: "BDT",
+      items,
+    }).catch((err) => console.error("GA4 MP:", err?.message || err));
+
+    sendTikTokPurchase({
+      orderId,
+      value,
+      currency: "BDT",
+      items,
+      customer,
+      eventSourceUrl,
+      clientIp,
+      userAgent,
+    }).catch((err) => console.error("TikTok:", err?.message || err));
 
     res.status(201).send({
       insertedId: result.insertedId,
