@@ -41,6 +41,45 @@ const client = new MongoClient(uri, {
 });
 
 
+function normalizePrivateKey(raw) {
+  if (!raw) return "";
+
+  let key = String(raw).trim();
+
+  // remove wrapping quotes
+  if (
+    (key.startsWith('"') && key.endsWith('"')) ||
+    (key.startsWith("'") && key.endsWith("'"))
+  ) {
+    key = key.slice(1, -1).trim();
+  }
+
+  // if whole JSON was pasted by mistake, extract private_key
+  if (key.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(key);
+      if (parsed.private_key) key = parsed.private_key;
+    } catch {
+      /* ignore */
+    }
+  }
+
+  // turn escaped newlines into real newlines
+  key = key.replace(/\\n/g, "\n");
+
+  // sometimes panels store real newlines already — fine
+  // fix Windows \r
+  key = key.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+
+  // ensure header/footer on own lines
+  if (!key.includes("BEGIN")) {
+    throw new Error("GOOGLE_PRIVATE_KEY missing BEGIN line");
+  }
+
+  return key;
+}
+
+
 
 // ——— helpers ———
 function getGoogleAccessToken() {
@@ -50,9 +89,8 @@ function getGoogleAccessToken() {
 
 async function getGoogleAccessTokenFromSA() {
   const email = process.env.GOOGLE_CLIENT_EMAIL;
-  let key = process.env.GOOGLE_PRIVATE_KEY;
+  const key = normalizePrivateKey(process.env.GOOGLE_PRIVATE_KEY);
   if (!email || !key) return null;
-  key = key.replace(/\\n/g, "\n");
 
   const now = Math.floor(Date.now() / 1000);
   const header = Buffer.from(
@@ -100,6 +138,8 @@ async function run() {
     const ordersCollection = db.collection("orders");
     const promoCollection = db.collection("promo_codes");
     const reviewsCollection = db.collection("reviews");
+    await ordersCollection.createIndex({ orderId: 1 }, { unique: true });
+    const countersCollection = db.collection("counters");
     // const promoCollection = db.collection("promo_codes");
 
     console.log("MongoDB connected successfully!");
@@ -366,7 +406,18 @@ async function run() {
     });
 
     // POST place order (guest COD)
- app.post("/orders", async (req, res) => {
+async function getNextOrderId() {
+  const res = await countersCollection.findOneAndUpdate(
+    { _id: "orders" },
+    { $inc: { seq: 1 } },
+    { upsert: true, returnDocument: "after" }
+  );
+  const seq = res?.value?.seq ?? res?.seq ?? 1;
+  return `MKD-${1000 + seq}`;
+}
+
+// POST place order (guest COD)
+app.post("/orders", async (req, res) => {
   try {
     const clientIp =
       (req.headers["x-forwarded-for"] || "")
@@ -391,21 +442,40 @@ async function run() {
       }
     }
 
-    const count = await ordersCollection.countDocuments();
-    const orderId = `MKD-${1001 + count}`;
+    const {
+      orderId: _ignoredOrderId,
+      paymentMethod: _ignoredPm,
+      status: _ignoredStatus,
+      courier: _ignoredCourier,
+      createdAt: _ignoredCreatedAt,
+      ...safeBody
+    } = req.body || {};
 
-    const order = {
-      orderId,
-      ...req.body,
-      paymentMethod: "COD",
-      status: "pending",
-      clientIp,
-      userAgent: req.headers["user-agent"] || "",
-      courier: null,
-      createdAt: new Date(),
-    };
+    let result;
+    let orderId;
+    let order;
 
-    const result = await ordersCollection.insertOne(order);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      orderId = await getNextOrderId();
+      order = {
+        ...safeBody,
+        orderId,
+        paymentMethod: "COD",
+        status: "pending",
+        clientIp,
+        userAgent: req.headers["user-agent"] || "",
+        courier: null,
+        createdAt: new Date(),
+      };
+
+      try {
+        result = await ordersCollection.insertOne(order);
+        break;
+      } catch (err) {
+        if (err?.code === 11000 && attempt < 2) continue;
+        throw err;
+      }
+    }
 
     const value = order.totalPrice ?? order.subtotal ?? 0;
     const items = order.items || [];
@@ -449,6 +519,11 @@ async function run() {
       acknowledged: result.acknowledged,
     });
   } catch (error) {
+    if (error?.code === 11000) {
+      return res
+        .status(409)
+        .send({ message: "Duplicate orderId, please retry." });
+    }
     res.status(500).send({ message: error.message });
   }
 });
@@ -553,29 +628,106 @@ app.get("/orders/:orderId/courier-status", async (req, res) => {
       }
     });
 
+    app.patch("/orders/:orderId", async (req, res) => {
+  try {
+    const orderId = req.params.orderId;
+    const body = req.body || {};
+
+    const existing = await ordersCollection.findOne({ orderId });
+    if (!existing) {
+      return res.status(404).send({ message: "Order not found" });
+    }
+
+    // client must not change these via this route
+    const {
+      orderId: _o,
+      createdAt: _c,
+      clientIp: _ip,
+      courier: _courier,
+      paymentMethod: _pm,
+      ...rest
+    } = body;
+
+    const $set = { ...rest, updatedAt: new Date() };
+
+    // keep courier object unless explicitly sent as null (rare)
+    if (body.courier === undefined) {
+      delete $set.courier;
+    }
+
+    const result = await ordersCollection.updateOne(
+      { orderId },
+      { $set }
+    );
+
+    const updated = await ordersCollection.findOne({ orderId });
+    res.send({ ...result, order: updated });
+  } catch (error) {
+    res.status(500).send({ message: error.message });
+  }
+});
+
+
+app.get("/admin/stats", async (req, res) => {
+  try {
+    const [
+      totalProducts,
+      totalOrders,
+      pendingOrders,
+      confirmedOrders,
+      shippedOrders,
+      deliveredOrders,
+      cancelledOrders,
+      lowStock,
+    ] = await Promise.all([
+      productsCollection.countDocuments(),
+      ordersCollection.countDocuments(),
+      ordersCollection.countDocuments({ status: "pending" }),
+      ordersCollection.countDocuments({ status: "confirmed" }),
+      ordersCollection.countDocuments({ status: "shipped" }),
+      ordersCollection.countDocuments({ status: "delivered" }),
+      ordersCollection.countDocuments({ status: "cancelled" }),
+      productsCollection.countDocuments({ stock: { $lte: 10 } }),
+    ]);
+
+    res.send({
+      totalProducts,
+      totalOrders,
+      pendingOrders,
+      confirmedOrders,
+      shippedOrders,
+      deliveredOrders,
+      cancelledOrders,
+      lowStock,
+    });
+  } catch (error) {
+    res.status(500).send({ message: error.message });
+  }
+});
+
 
     // ========== ADMIN STATS (optional test) ==========
-    app.get("/admin/stats", async (req, res) => {
-      try {
-        const totalProducts = await productsCollection.countDocuments();
-        const totalOrders = await ordersCollection.countDocuments();
-        const pendingOrders = await ordersCollection.countDocuments({
-          status: "pending",
-        });
-        const lowStock = await productsCollection.countDocuments({
-          stock: { $lte: 10 },
-        });
+    // app.get("/admin/stats", async (req, res) => {
+    //   try {
+    //     const totalProducts = await productsCollection.countDocuments();
+    //     const totalOrders = await ordersCollection.countDocuments();
+    //     const pendingOrders = await ordersCollection.countDocuments({
+    //       status: "pending",
+    //     });
+    //     const lowStock = await productsCollection.countDocuments({
+    //       stock: { $lte: 10 },
+    //     });
 
-        res.send({
-          totalProducts,
-          totalOrders,
-          pendingOrders,
-          lowStock,
-        });
-      } catch (error) {
-        res.status(500).send({ message: error.message });
-      }
-    });
+    //     res.send({
+    //       totalProducts,
+    //       totalOrders,
+    //       pendingOrders,
+    //       lowStock,
+    //     });
+    //   } catch (error) {
+    //     res.status(500).send({ message: error.message });
+    //   }
+    // });
 
     // collection
 
@@ -792,25 +944,26 @@ app.get("/orders/:orderId/courier-status", async (req, res) => {
 
     // admin marketting stats
 
-    app.get("/admin/marketing-status", (req, res) => {
-      res.send({
-        capiConfigured: Boolean(
-          process.env.META_CAPI_ACCESS_TOKEN && process.env.META_PIXEL_ID
-        ),
-        pixelId: process.env.META_PIXEL_ID || null,
-        metaAdsConfigured: Boolean(
-          process.env.META_AD_ACCOUNT_ID &&
-          (process.env.META_ADS_READ_TOKEN || process.env.META_CAPI_ACCESS_TOKEN)
-        ),
-        ga4Configured: Boolean(
-          process.env.GA4_PROPERTY_ID &&
-          process.env.GOOGLE_CLIENT_EMAIL &&
-          process.env.GOOGLE_PRIVATE_KEY
-        ),
-        adAccountId: process.env.META_AD_ACCOUNT_ID || null,
-        ga4PropertyId: process.env.GA4_PROPERTY_ID || null,
-      });
-    });
+  app.get("/admin/marketing-status", (req, res) => {
+  res.send({
+    capiConfigured: Boolean(
+      process.env.META_CAPI_ACCESS_TOKEN && process.env.META_PIXEL_ID
+    ),
+    metaAdsConfigured: Boolean(
+      process.env.META_AD_ACCOUNT_ID && process.env.META_ADS_READ_TOKEN
+    ),
+    ga4Configured: Boolean(
+      process.env.GA4_PROPERTY_ID &&
+        process.env.GOOGLE_CLIENT_EMAIL &&
+        process.env.GOOGLE_PRIVATE_KEY
+    ),
+    tiktokConfigured: Boolean(
+      process.env.TIKTOK_PIXEL_ID && process.env.TIKTOK_ACCESS_TOKEN
+    ),
+    tiktokPixelId: process.env.TIKTOK_PIXEL_ID || null,
+    pixelId: process.env.META_PIXEL_ID || null,
+  });
+});
 
     // Meta Ads insights (last 7 days)
     // Meta Ads insights
