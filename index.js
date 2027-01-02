@@ -79,6 +79,114 @@ function normalizePrivateKey(raw) {
   return key;
 }
 
+async function decreaseStockForOrder(productsCollection, items) {
+  if (!Array.isArray(items) || !items.length) return;
+
+  for (const item of items) {
+    const qty = Math.max(1, Number(item.qty) || 1);
+    let product = null;
+
+    if (item.productId && ObjectId.isValid(String(item.productId))) {
+      product = await productsCollection.findOne({
+        _id: new ObjectId(String(item.productId)),
+      });
+    }
+    if (!product && item.slug) {
+      product = await productsCollection.findOne({ slug: item.slug });
+    }
+    if (!product) {
+      console.warn("Stock skip: product not found", item.productId, item.slug);
+      continue;
+    }
+
+    // New schema: colors + inventory
+    if (Array.isArray(product.colors) && product.colors.length) {
+      const colorKey = String(item.color || "")
+        .toLowerCase()
+        .trim();
+      const lengthKey = String(item.size || "").trim();
+      const chestKey = String(item.chest || "").trim();
+
+      const colors = product.colors.map((c) => {
+        const nameEn = String(c.name?.en || "").toLowerCase();
+        const code = String(c.code || "").toLowerCase();
+        const matchColor =
+          !colorKey ||
+          code === colorKey ||
+          nameEn === colorKey ||
+          (nameEn && colorKey.includes(nameEn)) ||
+          (nameEn && nameEn.includes(colorKey));
+
+        if (!matchColor) return c;
+
+        let inventory = Array.isArray(c.inventory)
+          ? c.inventory.map((r) => ({ ...r }))
+          : [];
+        let decreased = false;
+
+        // length + chest
+        inventory = inventory.map((row) => {
+          const len = String(row.length || "").trim();
+          const body = String(row.bodySize || row.chest || "").trim();
+          const sameLen = !lengthKey || len === lengthKey;
+          const sameChest = !chestKey || body === chestKey;
+          if (!decreased && sameLen && sameChest) {
+            decreased = true;
+            return {
+              ...row,
+              stock: Math.max(0, (Number(row.stock) || 0) - qty),
+            };
+          }
+          return row;
+        });
+
+        // fallback: length only
+        if (!decreased && lengthKey) {
+          inventory = inventory.map((row) => {
+            if (!decreased && String(row.length || "").trim() === lengthKey) {
+              decreased = true;
+              return {
+                ...row,
+                stock: Math.max(0, (Number(row.stock) || 0) - qty),
+              };
+            }
+            return row;
+          });
+        }
+
+        if (!decreased && inventory.length === 0) {
+          return {
+            ...c,
+            stock: Math.max(0, (Number(c.stock) || 0) - qty),
+          };
+        }
+
+        const colorStock = inventory.length
+          ? inventory.reduce((s, r) => s + (Number(r.stock) || 0), 0)
+          : Math.max(0, (Number(c.stock) || 0) - (decreased ? 0 : qty));
+
+        return { ...c, inventory, stock: colorStock };
+      });
+
+      await productsCollection.updateOne(
+        { _id: product._id },
+        { $set: { colors, updatedAt: new Date() } }
+      );
+      continue;
+    }
+
+    // Legacy flat stock
+    await productsCollection.updateOne(
+      { _id: product._id },
+      { $inc: { stock: -qty }, $set: { updatedAt: new Date() } }
+    );
+    await productsCollection.updateOne(
+      { _id: product._id, stock: { $lt: 0 } },
+      { $set: { stock: 0 } }
+    );
+  }
+}
+
 
 
 // ——— helpers ———
@@ -477,23 +585,35 @@ app.post("/orders", async (req, res) => {
       }
     }
 
+    if (!result) {
+      return res.status(500).send({ message: "Could not create order" });
+    }
+
+    // Stock ONLY after successful order (not on add-to-cart)
+    try {
+      await decreaseStockForOrder(productsCollection, order.items || []);
+    } catch (e) {
+      console.error("Stock decrease error:", e.message);
+    }
+
     const value = order.totalPrice ?? order.subtotal ?? 0;
     const items = order.items || [];
     const customer = order.customer || {};
     const userAgent = req.headers["user-agent"];
     const eventSourceUrl = "https://www.maikada.shop/order-success";
 
-    // Non-blocking: Meta + GA4 + TikTok
-    sendMetaPurchase({
-      orderId,
-      value,
-      currency: "BDT",
-      items,
-      customer,
-      eventSourceUrl,
-      clientIp,
-      userAgent,
-    }).catch((err) => console.error("Meta CAPI:", err?.message || err));
+   sendMetaPurchase({
+  orderId,
+  value,
+  currency: "BDT",
+  items,
+  customer,
+  eventSourceUrl,
+  clientIp,
+  userAgent,
+  fbp: order.fbp || safeBody.fbp,
+  fbc: order.fbc || safeBody.fbc,
+}).catch((err) => console.error("Meta CAPI:", err?.message || err));
 
     sendGa4Purchase({
       orderId,
@@ -670,6 +790,11 @@ app.get("/orders/:orderId/courier-status", async (req, res) => {
 
 app.get("/admin/stats", async (req, res) => {
   try {
+    const byStatus = (s) =>
+      ordersCollection.countDocuments({
+        status: { $regex: new RegExp(`^${s}$`, "i") },
+      });
+
     const [
       totalProducts,
       totalOrders,
@@ -682,12 +807,14 @@ app.get("/admin/stats", async (req, res) => {
     ] = await Promise.all([
       productsCollection.countDocuments(),
       ordersCollection.countDocuments(),
-      ordersCollection.countDocuments({ status: "pending" }),
-      ordersCollection.countDocuments({ status: "confirmed" }),
-      ordersCollection.countDocuments({ status: "shipped" }),
-      ordersCollection.countDocuments({ status: "delivered" }),
-      ordersCollection.countDocuments({ status: "cancelled" }),
-      productsCollection.countDocuments({ stock: { $lte: 10 } }),
+      byStatus("pending"),
+      byStatus("confirmed"),
+      byStatus("shipped"),
+      byStatus("delivered"),
+      byStatus("cancelled"),
+      productsCollection.countDocuments({
+        $or: [{ stock: { $lte: 10 } }, { "colors.stock": { $lte: 10 } }],
+      }),
     ]);
 
     res.send({
@@ -707,27 +834,6 @@ app.get("/admin/stats", async (req, res) => {
 
 
     // ========== ADMIN STATS (optional test) ==========
-    // app.get("/admin/stats", async (req, res) => {
-    //   try {
-    //     const totalProducts = await productsCollection.countDocuments();
-    //     const totalOrders = await ordersCollection.countDocuments();
-    //     const pendingOrders = await ordersCollection.countDocuments({
-    //       status: "pending",
-    //     });
-    //     const lowStock = await productsCollection.countDocuments({
-    //       stock: { $lte: 10 },
-    //     });
-
-    //     res.send({
-    //       totalProducts,
-    //       totalOrders,
-    //       pendingOrders,
-    //       lowStock,
-    //     });
-    //   } catch (error) {
-    //     res.status(500).send({ message: error.message });
-    //   }
-    // });
 
     // collection
 
